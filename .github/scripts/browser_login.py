@@ -23,15 +23,20 @@ def main():
     password = os.environ["EASYECOM_PASSWORD"]
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(args=["--disable-blink-features=AutomationControlled"])
+        browser = p.chromium.launch(channel="chromium", args=["--disable-blink-features=AutomationControlled"])
         context = browser.new_context()
         page = context.new_page()
 
-        print("Browser login: opening login page ...")
-        page.goto(LOGIN_PAGE, wait_until="domcontentloaded")
-        try:
-            page.wait_for_selector("#email", timeout=60000)
-        except PlaywrightTimeout:
+        # The human check page finishes by itself. If it does not, load the page again.
+        for attempt in range(1, 4):
+            print(f"Browser login: opening login page (try {attempt}) ...")
+            page.goto(LOGIN_PAGE, wait_until="domcontentloaded")
+            try:
+                page.wait_for_selector("#email", timeout=30000)
+                break
+            except PlaywrightTimeout:
+                print("Browser login: the login form did not load yet. Page:", page.url, "title:", repr(page.title()))
+        else:
             print("Browser login: the login form did not load. The human check blocked the page.", file=sys.stderr)
             sys.exit(1)
 
