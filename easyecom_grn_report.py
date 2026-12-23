@@ -70,9 +70,13 @@ DEFAULT_HEADERS = {
     "accept-language": "en-GB,en-US;q=0.9,en;q=0.8",
     "priority": "u=1, i",
     "referer": "https://app.easyecom.io/V2/reports/reports-HomePage",
+    "sec-ch-ua": '"Chromium";v="159", "Google Chrome";v="159", "Not-A.Brand";v="24"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
     "sec-fetch-dest": "empty",
     "sec-fetch-mode": "cors",
     "sec-fetch-site": "same-origin",
+    "upgrade-insecure-requests": "1",
     "user-agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
