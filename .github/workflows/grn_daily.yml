@@ -16,15 +16,19 @@ jobs:
         with:
           python-version: "3.13"
 
-      - run: pip install requests google-cloud-bigquery
+      - run: pip install requests google-cloud-bigquery playwright
+      - run: playwright install --with-deps chromium
 
       - name: Write BigQuery key file
         env:
           BQ_KEY: ${{ secrets.BIGQUERY_SERVICE_ACCOUNT }}
         run: printf '%s' "$BQ_KEY" > bigquery_service_account.json
 
-      - name: Download GRN report and load to BigQuery
+      - name: Log in with a browser
         env:
           EASYECOM_EMAIL: ${{ secrets.EASYECOM_EMAIL }}
           EASYECOM_PASSWORD: ${{ secrets.EASYECOM_PASSWORD }}
+        run: python .github/scripts/browser_login.py
+
+      - name: Download GRN report and load to BigQuery
         run: python easyecom_grn_report.py --out "$RUNNER_TEMP/grn_detailed_report.csv"

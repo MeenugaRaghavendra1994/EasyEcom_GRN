@@ -1,0 +1,93 @@
+"""Log in to EasyEcom with a headless browser and pass the cookie to later steps.
+
+The EasyEcom site shows a human check to server addresses such as GitHub's.
+A real browser passes the check. This script logs in inside the browser, then
+writes EASYECOM_COOKIE and EASYECOM_XSRF_TOKEN to GITHUB_ENV for the report script.
+"""
+
+import base64
+import json
+import os
+import sys
+from urllib.parse import unquote
+
+from playwright.sync_api import sync_playwright
+
+BASE = "https://app.easyecom.io"
+LOGIN_PAGE = BASE + "/V2/account/auth/login"
+
+POST_JS = """async ([path, body]) => {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: {'content-type': 'application/json', 'accept': 'application/json'},
+    credentials: 'same-origin',
+    body: JSON.stringify(body)
+  });
+  return await r.text();
+}"""
+
+GET_JS = """async (path) => {
+  const r = await fetch(path, {headers: {'accept': 'application/json'}, credentials: 'same-origin'});
+  return await r.text();
+}"""
+
+
+def b64(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+def main():
+    email = os.environ["EASYECOM_EMAIL"]
+    password = os.environ["EASYECOM_PASSWORD"]
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        context = browser.new_context()
+        page = context.new_page()
+
+        print("Browser login: opening login page ...")
+        page.goto(LOGIN_PAGE, wait_until="networkidle")
+        page.wait_for_timeout(3000)
+
+        print("Browser login: sending email and password ...")
+        text = page.evaluate(POST_JS, ["/auth/loginEmailPassword", {"email": b64(email), "password": b64(password)}])
+        try:
+            data = json.loads(text)
+        except ValueError:
+            print("Browser login failed. Server said:\n" + text[:500], file=sys.stderr)
+            sys.exit(1)
+
+        print("Browser login: reading the account list ...")
+        accounts = json.loads(page.evaluate(GET_JS, "/selectUserFromEmailLogin/" + email))
+        choices = []
+        for company in accounts if isinstance(accounts, list) else []:
+            for child in company.get("child", []):
+                choices.append(child)
+        if not choices:
+            print("Browser login: no account found.", file=sys.stderr)
+            sys.exit(1)
+
+        target = next((c for c in choices if c.get("verified") == 1 and c.get("active") == 1), choices[0])
+        company = target.get("parentCompanyName") or target.get("companyName") or ""
+        print(f"Browser login: signing in to '{company}' (cid {target.get('cid')}) ...")
+        page.evaluate(GET_JS, target.get("signInLink"))
+
+        cookies = context.cookies()
+        browser.close()
+
+    names = sorted(c["name"] for c in cookies)
+    print("Browser login: cookies:", names)
+    if "PHPSESSID" not in names:
+        print("Browser login: no PHPSESSID cookie. Login did not complete.", file=sys.stderr)
+        sys.exit(1)
+
+    cookie = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+    xsrf = unquote(next((c["value"] for c in cookies if c["name"] == "XSRF-TOKEN"), ""))
+
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+        env_file.write(f"EASYECOM_COOKIE={cookie}\n")
+        env_file.write(f"EASYECOM_XSRF_TOKEN={xsrf}\n")
+
+
+if __name__ == "__main__":
+    main()
