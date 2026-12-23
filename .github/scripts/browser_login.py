@@ -8,6 +8,7 @@ for the report script.
 
 import os
 import sys
+import time
 from urllib.parse import unquote
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
@@ -56,6 +57,17 @@ def main():
         if "2fa" in page.url.lower():
             print("Browser login: 2FA is turned on for this account. The daily workflow cannot enter the code sent to email. "
                   "Turn off 2FA, or run easyecom_grn_report.py by hand and enter the code.", file=sys.stderr)
+            sys.exit(1)
+
+        # The site may show a company choice page first. Wait for the dashboard.
+        deadline = time.time() + 30
+        while time.time() < deadline and "/V2/Dashboards" not in page.url:
+            page.wait_for_timeout(1000)
+        if "/V2/Dashboards" not in page.url:
+            print("Browser login: the dashboard did not open. Page:", page.url)
+            for el in page.query_selector_all("a, button"):
+                text = el.evaluate("e => (e.innerText || '').trim().slice(0, 60) + ' | ' + (e.getAttribute('href') || '')")
+                print("  element:", text)
             sys.exit(1)
         print("Browser login: signed in, page:", page.url)
 
