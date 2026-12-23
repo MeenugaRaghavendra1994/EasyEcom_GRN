@@ -56,9 +56,23 @@ def main():
         except ValueError:
             print("Browser login failed. Server said:\n" + text[:500], file=sys.stderr)
             sys.exit(1)
+        if "message" in data and str(data.get("message")).lower() not in ("success", "ok"):
+            print("Browser login failed. Server said:\n" + json.dumps(data, indent=2)[:1500], file=sys.stderr)
+            sys.exit(1)
+
+        body = data.get("data") or data
+        if body.get("twoFactorRequired"):
+            print("Browser login: 2FA is turned on for this account. The daily workflow cannot enter the code sent to email. "
+                  "Turn off 2FA, or run easyecom_grn_report.py by hand and enter the code.", file=sys.stderr)
+            sys.exit(1)
 
         print("Browser login: reading the account list ...")
-        accounts = json.loads(page.evaluate(GET_JS, "/selectUserFromEmailLogin/" + email))
+        accounts_text = page.evaluate(GET_JS, "/selectUserFromEmailLogin/" + email)
+        try:
+            accounts = json.loads(accounts_text)
+        except ValueError:
+            print("Browser login: account list did not return JSON. Server said:\n" + accounts_text[:500], file=sys.stderr)
+            sys.exit(1)
         choices = []
         for company in accounts if isinstance(accounts, list) else []:
             for child in company.get("child", []):
@@ -69,8 +83,12 @@ def main():
 
         target = next((c for c in choices if c.get("verified") == 1 and c.get("active") == 1), choices[0])
         company = target.get("parentCompanyName") or target.get("companyName") or ""
+        sign_in_link = target.get("signInLink")
+        if not sign_in_link:
+            print("Browser login: the account has no sign-in link. It may need email verification.", file=sys.stderr)
+            sys.exit(1)
         print(f"Browser login: signing in to '{company}' (cid {target.get('cid')}) ...")
-        page.evaluate(GET_JS, target.get("signInLink"))
+        page.evaluate(GET_JS, sign_in_link)
 
         cookies = context.cookies()
         browser.close()
