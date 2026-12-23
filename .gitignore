@@ -1,0 +1,8 @@
+.env
+bigquery_service_account.json
+service_account.json
+.cloud-attachments/
+.freebuff/
+__pycache__/
+*.csv
+*.log
