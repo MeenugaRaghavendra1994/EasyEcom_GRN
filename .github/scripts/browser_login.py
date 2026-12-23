@@ -9,12 +9,14 @@ import base64
 import json
 import os
 import sys
+import time
 from urllib.parse import unquote
 
 from playwright.sync_api import sync_playwright
 
 BASE = "https://app.easyecom.io"
 LOGIN_PAGE = BASE + "/V2/account/auth/login"
+LOGIN_ATTEMPTS = 3
 
 POST_JS = """async ([path, body]) => {
   const r = await fetch(path, {
@@ -36,26 +38,48 @@ def b64(text):
     return base64.b64encode(text.encode()).decode()
 
 
+def wait_for_login_page(page, seconds=30):
+    """Wait until the human check page is gone and the login page is shown."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if "human verification" not in page.title().lower():
+            time.sleep(1)
+            return
+        page.wait_for_timeout(1000)
+    print("Browser login: the human check did not finish in time.", file=sys.stderr)
+    sys.exit(1)
+
+
 def main():
     email = os.environ["EASYECOM_EMAIL"]
     password = os.environ["EASYECOM_PASSWORD"]
 
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(args=["--disable-blink-features=AutomationControlled"])
         context = browser.new_context()
         page = context.new_page()
 
         print("Browser login: opening login page ...")
-        page.goto(LOGIN_PAGE, wait_until="networkidle")
-        page.wait_for_timeout(3000)
+        page.goto(LOGIN_PAGE, wait_until="domcontentloaded")
+        wait_for_login_page(page)
 
-        print("Browser login: sending email and password ...")
-        text = page.evaluate(POST_JS, ["/auth/loginEmailPassword", {"email": b64(email), "password": b64(password)}])
-        try:
-            data = json.loads(text)
-        except ValueError:
+        data = None
+        text = ""
+        for attempt in range(1, LOGIN_ATTEMPTS + 1):
+            print(f"Browser login: sending email and password (try {attempt}) ...")
+            text = page.evaluate(POST_JS, ["/auth/loginEmailPassword", {"email": b64(email), "password": b64(password)}])
+            try:
+                data = json.loads(text)
+                break
+            except ValueError:
+                print("Browser login: the site showed the human check again.")
+                if attempt < LOGIN_ATTEMPTS:
+                    page.goto(LOGIN_PAGE, wait_until="domcontentloaded")
+                    wait_for_login_page(page)
+        if data is None:
             print("Browser login failed. Server said:\n" + text[:500], file=sys.stderr)
             sys.exit(1)
+
         if "message" in data and str(data.get("message")).lower() not in ("success", "ok"):
             print("Browser login failed. Server said:\n" + json.dumps(data, indent=2)[:1500], file=sys.stderr)
             sys.exit(1)
