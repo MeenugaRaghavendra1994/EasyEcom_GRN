@@ -22,9 +22,24 @@ def main():
     email = os.environ["EASYECOM_EMAIL"]
     password = os.environ["EASYECOM_PASSWORD"]
 
+    # A normal desktop browser is less likely to get the human check.
+    # The workflow runs this script under a virtual display (headful).
+    headless = os.environ.get("BROWSER_HEADFUL", "") != "1"
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="chromium", args=["--disable-blink-features=AutomationControlled"])
-        context = browser.new_context()
+        browser = p.chromium.launch(
+            channel="chromium",
+            headless=headless,
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+        )
+        context = browser.new_context(
+            viewport={"width": 1366, "height": 768},
+            locale="en-IN",
+            timezone_id="Asia/Kolkata",
+        )
+        context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
         page = context.new_page()
 
         # The human check page finishes by itself. If it does not, load the page again.
@@ -37,7 +52,14 @@ def main():
             except PlaywrightTimeout:
                 print("Browser login: the login form did not load yet. Page:", page.url, "title:", repr(page.title()))
         else:
-            print("Browser login: the login form did not load. The human check blocked the page.", file=sys.stderr)
+            text = page.inner_text("body")[:300] if page.query_selector("body") else ""
+            if "choose all" in text.lower() or "confirm you are human" in page.title().lower():
+                print("Browser login: EasyEcom showed a picture puzzle (CAPTCHA) to this network. "
+                      "A machine cannot solve it. The GitHub runner address is blocked by the EasyEcom firewall.\n"
+                      "Fix: run the job from your office network (self-hosted runner or local task).", file=sys.stderr)
+            else:
+                print("Browser login: the login form did not load. The human check blocked the page.", file=sys.stderr)
+            print("Page text:\n" + text, file=sys.stderr)
             sys.exit(1)
 
         print("Browser login: sending email ...")

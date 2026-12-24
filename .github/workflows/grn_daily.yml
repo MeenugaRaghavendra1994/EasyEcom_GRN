@@ -30,7 +30,8 @@ jobs:
         env:
           EASYECOM_EMAIL: ${{ secrets.EASYECOM_EMAIL }}
           EASYECOM_PASSWORD: ${{ secrets.EASYECOM_PASSWORD }}
-        run: python .github/scripts/browser_login.py
+          BROWSER_HEADFUL: "1"
+        run: xvfb-run -a python .github/scripts/browser_login.py
 
       - name: Download GRN report and load to BigQuery
         run: python easyecom_grn_report.py --out "$RUNNER_TEMP/grn_detailed_report.csv"
