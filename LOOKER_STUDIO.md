@@ -41,6 +41,6 @@ The layout follows the attached Excel file.
 
 ## Notes
 
-- The workflow runs three times a day (09:00, 13:00, 18:00 IST) and replaces the rows in `grn_detailed`, so `updated_at` (UTC) always shows the last load time.
+- The schedule is off. Start the workflow by hand from the Actions tab. Each run replaces the rows in `grn_detailed`, so `updated_at` (UTC) always shows the last load time.
 - SLA is 2 days, counted from PO date to GRN date (today for pending POs).
 - The report only has POs that have a GRN.

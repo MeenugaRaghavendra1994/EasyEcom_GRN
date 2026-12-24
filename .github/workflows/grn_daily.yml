@@ -1,11 +1,8 @@
 name: EasyEcom GRN daily
 
 on:
-  schedule:
-    # IST = UTC + 5:30
-    - cron: "30 3 * * *"   # 09:00 IST
-    - cron: "30 7 * * *"   # 13:00 IST
-    - cron: "30 12 * * *"  # 18:00 IST
+  # Schedule removed: EasyEcom shows a CAPTCHA to GitHub runner addresses.
+  # Start the job by hand from the Actions tab (workflow_dispatch).
   workflow_dispatch:
 
 jobs:
