@@ -38,7 +38,7 @@ See [LOOKER_STUDIO.md](LOOKER_STUDIO.md) for the steps to build the Looker Studi
 
 ## GitHub Actions
 
-`.github/workflows/grn_daily.yml` runs by hand from the Actions tab. The schedule is off.
+`.github/workflows/grn_daily.yml` runs every day at 09:00, 13:00 and 18:00 IST (03:30, 07:30 and 12:30 UTC), and can also be started by hand from the Actions tab.
 The workflow keeps `.easyecom_token.json` between runs with an Actions cache, so the token is refreshed only when it is expired.
 
 Repository secrets needed: `EASYECOM_EMAIL`, `EASYECOM_PASSWORD`, `EASYECOM_API_KEY`, `EASYECOM_LOCATION_KEY`, `BIGQUERY_SERVICE_ACCOUNT` (the full service account JSON).
