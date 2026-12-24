@@ -12,7 +12,8 @@ Defaults: start `2026-12-01`, end today, warehouse `Orchid_Malur01`.
 
 The script uses the EasyEcom API (`https://api.easyecom.io`):
 
-1. `POST /access/token` with the `x-api-key` header and email, password, `location_key` in the body. This makes a new JWT token on each run.
+1. Use the saved JWT token in `.easyecom_token.json` when it is still valid (more than 10 minutes left).
+   Only when the token is missing or near expiry, call `POST /access/token` with the `x-api-key` header and email, password, `location_key` in the body, then save the new token.
 2. `POST /reports/queue` with report type `GRN_DETAILS_REPORT` and the dates.
 3. `GET /reports/download?reportId=...` until the report is `COMPLETED`.
 4. Download the CSV file from the link.
@@ -20,10 +21,10 @@ The script uses the EasyEcom API (`https://api.easyecom.io`):
 
 Environment variables (in `.env` locally, or in GitHub secrets):
 
-- `EASYECOM_EMAIL`: EasyEcom login email.
-- `EASYECOM_PASSWORD`: EasyEcom login password.
 - `EASYECOM_API_KEY`: EasyEcom `x-api-key` (Account Settings > Change credentials).
-- `EASYECOM_LOCATION_KEY`: Seller ID (location key) of the login location.
+- `EASYECOM_EMAIL`: EasyEcom login email. Needed only for a new token.
+- `EASYECOM_PASSWORD`: EasyEcom login password. Needed only for a new token.
+- `EASYECOM_LOCATION_KEY`: Seller ID (location key) of the login location. Needed only for a new token.
 
 ## BigQuery objects
 
@@ -38,5 +39,6 @@ See [LOOKER_STUDIO.md](LOOKER_STUDIO.md) for the steps to build the Looker Studi
 ## GitHub Actions
 
 `.github/workflows/grn_daily.yml` runs by hand from the Actions tab. The schedule is off.
+The workflow keeps `.easyecom_token.json` between runs with an Actions cache, so the token is refreshed only when it is expired.
 
 Repository secrets needed: `EASYECOM_EMAIL`, `EASYECOM_PASSWORD`, `EASYECOM_API_KEY`, `EASYECOM_LOCATION_KEY`, `BIGQUERY_SERVICE_ACCOUNT` (the full service account JSON).

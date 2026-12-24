@@ -1,9 +1,10 @@
 """Download the EasyEcom GRN Details report with the EasyEcom API.
 
 Flow:
-  1. Get a JWT token: POST https://api.easyecom.io/access/token with the
-     x-api-key header and email, password, location_key in the body.
-     A new token is made on each run, so it never runs out.
+  1. Use the saved JWT token from .easyecom_token.json when it is still valid.
+     Call POST https://api.easyecom.io/access/token only when the token is
+     missing or near expiry (x-api-key header, email, password, location_key
+     in the body), then save the new token.
   2. Start the report: POST https://api.easyecom.io/reports/queue with the
      GRN_DETAILS_REPORT report type and the date range.
   3. Poll GET https://api.easyecom.io/reports/download?reportId=... until
@@ -14,22 +15,23 @@ Flow:
 Defaults: start = 2026-12-01, end = today, warehouse = Orchid_Malur01.
 
 Environment variables (or a .env file next to this script):
-  EASYECOM_EMAIL         EasyEcom login email
-  EASYECOM_PASSWORD      EasyEcom login password
   EASYECOM_API_KEY       EasyEcom x-api-key (Account Settings > Change credentials)
-  EASYECOM_LOCATION_KEY  Seller ID (location key) of the login location
+  EASYECOM_EMAIL         EasyEcom login email (only needed for a new token)
+  EASYECOM_PASSWORD      EasyEcom login password (only needed for a new token)
+  EASYECOM_LOCATION_KEY  Seller ID (location key) of the login location (only needed for a new token)
 
 Example:
   python easyecom_grn_report.py
 """
 
 import argparse
+import base64
 import csv
 import json
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 from google.cloud import bigquery
@@ -39,6 +41,8 @@ TOKEN_URL = API + "/access/token"
 QUEUE_URL = API + "/reports/queue"
 DOWNLOAD_URL = API + "/reports/download"
 REPORT_TYPE = "GRN_DETAILS_REPORT"
+TOKEN_FILE = ".easyecom_token.json"
+TOKEN_MARGIN_MINUTES = 10
 DEFAULT_START = "2026-12-01"
 DEFAULT_WAREHOUSE = "Orchid_Malur01"
 BQ_KEY_FILE = "bigquery_service_account.json"
@@ -85,6 +89,44 @@ def load_dotenv(path=".env"):
 def stop(message):
     print(message, file=sys.stderr)
     sys.exit(1)
+
+
+def token_expiry(token):
+    """Return the expiry time (UTC) from the JWT payload, or None."""
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        exp = json.loads(base64.urlsafe_b64decode(payload))["exp"]
+        return datetime.fromtimestamp(exp, timezone.utc)
+    except (IndexError, ValueError, KeyError):
+        return None
+
+
+def read_saved_token(path=TOKEN_FILE):
+    """Return the saved JWT token, or None when there is no saved token."""
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            token = (json.load(handle) or {}).get("jwt_token")
+    except (OSError, ValueError):
+        return None
+    return token or None
+
+
+def save_token(token, path=TOKEN_FILE):
+    expiry = token_expiry(token)
+    data = {"jwt_token": token, "expires_at": expiry.isoformat() if expiry else None}
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
+
+
+def token_is_valid(token):
+    """True when the token has more than TOKEN_MARGIN_MINUTES left."""
+    expiry = token_expiry(token) if token else None
+    if not expiry:
+        return False
+    return expiry - datetime.now(timezone.utc) > timedelta(minutes=TOKEN_MARGIN_MINUTES)
 
 
 def get_jwt_token(session, api_key, email, password, location_key):
@@ -235,21 +277,30 @@ def main():
     parser.add_argument("--poll-attempts", type=int, default=60, help="Maximum number of status checks")
     args = parser.parse_args()
 
-    email = os.environ.get("EASYECOM_EMAIL", "").strip()
-    password = os.environ.get("EASYECOM_PASSWORD", "")
     api_key = os.environ.get("EASYECOM_API_KEY", "").strip()
-    location_key = os.environ.get("EASYECOM_LOCATION_KEY", "").strip()
-    missing = [name for name, value in (
-        ("EASYECOM_EMAIL", email),
-        ("EASYECOM_PASSWORD", password),
-        ("EASYECOM_API_KEY", api_key),
-        ("EASYECOM_LOCATION_KEY", location_key),
-    ) if not value]
-    if missing:
-        stop("Missing environment variables: " + ", ".join(missing))
+    if not api_key:
+        stop("Missing environment variable: EASYECOM_API_KEY")
 
     with requests.Session() as session:
-        token = get_jwt_token(session, api_key, email, password, location_key)
+        token = read_saved_token()
+        if token_is_valid(token):
+            hours_left = (token_expiry(token) - datetime.now(timezone.utc)).total_seconds() / 3600
+            print(f"Authorization: using the saved JWT token ({hours_left:.1f} hours left). No refresh needed.")
+        else:
+            email = os.environ.get("EASYECOM_EMAIL", "").strip()
+            password = os.environ.get("EASYECOM_PASSWORD", "")
+            location_key = os.environ.get("EASYECOM_LOCATION_KEY", "").strip()
+            missing = [name for name, value in (
+                ("EASYECOM_EMAIL", email),
+                ("EASYECOM_PASSWORD", password),
+                ("EASYECOM_LOCATION_KEY", location_key),
+            ) if not value]
+            if missing:
+                stop("The saved token is missing or expired, and these variables are not set: " + ", ".join(missing))
+            token = get_jwt_token(session, api_key, email, password, location_key)
+            save_token(token)
+            print("Authorization: new token saved to " + TOKEN_FILE)
+
         headers = {"x-api-key": api_key, "Authorization": "Bearer " + token}
 
         report_id = request_report(session, headers, args.start, args.end)

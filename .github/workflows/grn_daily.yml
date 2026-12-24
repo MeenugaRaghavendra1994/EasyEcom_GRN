@@ -15,6 +15,16 @@ jobs:
 
       - run: pip install requests google-cloud-bigquery
 
+      # Keep the saved JWT token between runs, so the script refreshes it only
+      # when it is missing or expired.
+      - name: Restore the saved JWT token
+        uses: actions/cache@v4
+        with:
+          path: .easyecom_token.json
+          key: easyecom-token-${{ github.run_id }}
+          restore-keys: |
+            easyecom-token-
+
       - name: Write BigQuery key file
         env:
           BQ_KEY: ${{ secrets.BIGQUERY_SERVICE_ACCOUNT }}
