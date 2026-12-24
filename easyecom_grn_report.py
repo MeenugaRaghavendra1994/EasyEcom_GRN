@@ -1,28 +1,29 @@
-"""Download the EasyEcom New GRN Detailed report.
+"""Download the EasyEcom GRN Details report with the EasyEcom API.
 
 Flow:
-  1. Login with email and password (or use an existing EASYECOM_COOKIE).
-  2. Find the warehouse id for the warehouse name.
-  3. API 1 starts the report job and returns a job (report) ID.
-  4. API 2 lists the jobs; the job with that ID has a download link for the CSV.
-  5. The CSV is downloaded from the link.
-  6. The report rows are stored in BigQuery (table created when missing).
+  1. Get a JWT token: POST https://api.easyecom.io/access/token with the
+     x-api-key header and email, password, location_key in the body.
+     A new token is made on each run, so it never runs out.
+  2. Start the report: POST https://api.easyecom.io/reports/queue with the
+     GRN_DETAILS_REPORT report type and the date range.
+  3. Poll GET https://api.easyecom.io/reports/download?reportId=... until
+     the report is COMPLETED and has a download link.
+  4. Download the CSV file.
+  5. Store all rows in BigQuery (table created when missing).
 
-Defaults: start = 2026-12-01 00:00:00, end = today 23:59:59,
-warehouse = Orchid_Malur01.
+Defaults: start = 2026-12-01, end = today, warehouse = Orchid_Malur01.
 
-Credentials (environment variables, or a .env file next to this script):
-  EASYECOM_EMAIL       EasyEcom login email
-  EASYECOM_PASSWORD    EasyEcom login password
-  EASYECOM_COOKIE      Optional: skip login and use this cookie header value
-  EASYECOM_XSRF_TOKEN  Optional: XSRF-TOKEN value when EASYECOM_COOKIE is used
+Environment variables (or a .env file next to this script):
+  EASYECOM_EMAIL         EasyEcom login email
+  EASYECOM_PASSWORD      EasyEcom login password
+  EASYECOM_API_KEY       EasyEcom x-api-key (Account Settings > Change credentials)
+  EASYECOM_LOCATION_KEY  Seller ID (location key) of the login location
 
 Example:
   python easyecom_grn_report.py
 """
 
 import argparse
-import base64
 import csv
 import json
 import os
@@ -33,15 +34,12 @@ from datetime import datetime, timezone
 import requests
 from google.cloud import bigquery
 
-BASE = "https://app.easyecom.io"
-LOGIN_PAGE = BASE + "/V2/account/auth/login"
-LOGIN_URL = BASE + "/auth/loginEmailPassword"
-ACCOUNTS_URL = BASE + "/selectUserFromEmailLogin/"
-TWOFA_URL = BASE + "/2fa/validate"
-QUEUE_URL = BASE + "/jobs/NewGRNDetailed-report-job-queue"
-EXPORT_URL = BASE + "/easyecom_laravel/public/index.php/Jobs/exportJobs"
-WAREHOUSES_URL = BASE + "/getCompanies?types=1,5,6,7"
-DEFAULT_START = "2026-12-01 00:00:00"
+API = "https://api.easyecom.io"
+TOKEN_URL = API + "/access/token"
+QUEUE_URL = API + "/reports/queue"
+DOWNLOAD_URL = API + "/reports/download"
+REPORT_TYPE = "GRN_DETAILS_REPORT"
+DEFAULT_START = "2026-12-01"
 DEFAULT_WAREHOUSE = "Orchid_Malur01"
 BQ_KEY_FILE = "bigquery_service_account.json"
 BQ_DATASET = "Easyecom_orders"
@@ -49,38 +47,21 @@ BQ_TABLE = "grn_detailed"
 BQ_LOCATION = "asia-south1"
 
 # BigQuery column: (report CSV column, BigQuery type)
+# The API report has no vendor code and no category column.
 REPORT_COLUMNS = {
-    "po_id": ("PO Id", "STRING"),
-    "po_ref": ("PO Ref", "STRING"),
-    "vendor_name": ("Vendor Name", "STRING"),
-    "vendor_code": ("Vendor Code", "STRING"),
-    "po_status": ("PO Status", "STRING"),
-    "po_date": ("PO Date", "DATE"),
-    "grn_no": ("GRN No", "STRING"),
-    "grn_date": ("GRN Date", "DATE"),
-    "sku": ("SKU", "STRING"),
-    "product_name": ("Product Name", "STRING"),
-    "category": ("Category", "STRING"),
-    "po_ordered_qty": ("PO Ordered Quantity", "INTEGER"),
-    "grn_received_qty": ("GRN Received Quantity", "INTEGER"),
-}
-
-DEFAULT_HEADERS = {
-    "accept": "application/json, text/plain, */*",
-    "accept-language": "en-GB,en-US;q=0.9,en;q=0.8",
-    "priority": "u=1, i",
-    "referer": "https://app.easyecom.io/V2/reports/reports-HomePage",
-    "sec-ch-ua": '"Chromium";v="159", "Google Chrome";v="159", "Not-A.Brand";v="24"',
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-    "sec-fetch-dest": "empty",
-    "sec-fetch-mode": "cors",
-    "sec-fetch-site": "same-origin",
-    "upgrade-insecure-requests": "1",
-    "user-agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
-    ),
+    "po_id": ("poNo", "STRING"),
+    "po_ref": ("poRef", "STRING"),
+    "vendor_name": ("vendorName", "STRING"),
+    "vendor_code": (None, "STRING"),
+    "po_status": ("poStatus", "STRING"),
+    "po_date": ("poDate", "DATE"),
+    "grn_no": ("grnNo", "STRING"),
+    "grn_date": ("grnDetailsDate", "DATE"),
+    "sku": ("sku", "STRING"),
+    "product_name": ("productName", "STRING"),
+    "category": (None, "STRING"),
+    "po_ordered_qty": ("poQty", "INTEGER"),
+    "grn_received_qty": ("receivedQty", "INTEGER"),
 }
 
 FAIL_WORDS = ("fail", "error", "cancel")
@@ -101,197 +82,87 @@ def load_dotenv(path=".env"):
             os.environ.setdefault(key, value)
 
 
-def build_headers(cookie="", xsrf=""):
-    headers = dict(DEFAULT_HEADERS)
-    if cookie:
-        headers["cookie"] = cookie
-    if xsrf:
-        headers["x-xsrf-token"] = xsrf
-    return headers
+def stop(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
 
 
-def b64(text):
-    return base64.b64encode(text.encode()).decode()
-
-
-def login(session, email, password, cid=""):
-    """Log in and return the headers to use for the API calls."""
-    headers = build_headers()
-    headers["origin"] = BASE
-    headers["referer"] = LOGIN_PAGE
-
-    print("Login: opening login page ...")
-    session.get(LOGIN_PAGE, headers=headers, timeout=30)
-
-    print("Login: sending email and password ...")
+def get_jwt_token(session, api_key, email, password, location_key):
+    """Call the Authorization API and return a fresh JWT token."""
+    print("Authorization: getting a new JWT token ...")
     response = session.post(
-        LOGIN_URL,
-        headers=headers,
-        json={"email": b64(email), "password": b64(password)},
+        TOKEN_URL,
+        headers={"x-api-key": api_key},
+        json={"email": email, "password": password, "location_key": location_key},
         timeout=60,
     )
+    if response.status_code != 200:
+        stop(f"Authorization failed (HTTP {response.status_code}). Server said:\n{response.text[:800]}")
     try:
-        data = response.json()
+        data = response.json().get("data") or {}
     except ValueError:
-        print("Login failed. Server said:\n" + response.text[:500], file=sys.stderr)
-        sys.exit(1)
+        stop("Authorization did not return JSON. First 800 characters:\n" + response.text[:800])
+    token = (data.get("token") or {}).get("jwt_token")
+    if not token:
+        stop("Authorization did not return a JWT token. Response:\n" + json.dumps(data)[:800])
+    expires_in = (data.get("token") or {}).get("expires_in")
+    if expires_in:
+        print(f"Authorization: token is valid for {int(expires_in) // 3600} hours.")
+    print(f"Authorization: signed in as {data.get('userName', '')} ({data.get('companyname', '')}).")
+    return token
 
-    if response.status_code != 200 or "message" in data and str(data.get("message")).lower() not in ("success", "ok"):
-        print("Login failed. Server said:\n" + json.dumps(data, indent=2)[:1500], file=sys.stderr)
-        sys.exit(1)
 
-    body = data.get("data") or data
-    login_email = body.get("email") or email
+def request_report(session, headers, start, end):
+    """Queue the GRN report and return the report id."""
+    print(f"Queue report: {REPORT_TYPE} from {start} to {end} ...")
+    response = session.post(
+        QUEUE_URL,
+        headers=headers,
+        json={"reportType": REPORT_TYPE, "params": {"startDate": start, "endDate": end}},
+        timeout=60,
+    )
+    if response.status_code != 200:
+        stop(f"Queue report failed (HTTP {response.status_code}). Server said:\n{response.text[:800]}")
+    try:
+        report_id = ((response.json() or {}).get("data") or {}).get("reportId")
+    except ValueError:
+        stop("Queue report did not return JSON. First 800 characters:\n" + response.text[:800])
+    if not report_id:
+        stop("No report id in the queue response:\n" + response.text[:800])
+    return report_id
 
-    if body.get("twoFactorRequired"):
-        code = input("Enter the 2FA / OTP code sent to your email: ").strip()
-        twofa = session.post(
-            TWOFA_URL,
+
+def wait_for_download_link(session, headers, report_id, interval, attempts):
+    """Check the report status until it is COMPLETED. Return the download link."""
+    for _ in range(attempts):
+        response = session.get(
+            DOWNLOAD_URL,
             headers=headers,
-            json={"code": code, "context": "login", "email": login_email},
+            params={"reportId": report_id},
             timeout=60,
         )
-        twofa.raise_for_status()
-        body = twofa.json().get("data") or {}
-        login_email = body.get("email") or login_email
+        if response.status_code != 200:
+            stop(f"Report status check failed (HTTP {response.status_code}). Server said:\n{response.text[:800]}")
+        try:
+            data = (response.json() or {}).get("data") or {}
+        except ValueError:
+            stop("Report status check did not return JSON. First 800 characters:\n" + response.text[:800])
 
-    print("Login: reading the account list ...")
-    accounts_response = session.get(ACCOUNTS_URL + login_email, headers=headers, timeout=60)
-    accounts_response.raise_for_status()
-    companies = accounts_response.json()
-
-    choices = []
-    for company in companies if isinstance(companies, list) else []:
-        for child in company.get("child", []):
-            choices.append(child)
-    if not choices:
-        print("Login: no account found for this email:\n" + accounts_response.text[:800], file=sys.stderr)
-        sys.exit(1)
-
-    target = None
-    if cid:
-        target = next((c for c in choices if str(c.get("cid")) == str(cid)), None)
-    if target is None:
-        target = next((c for c in choices if c.get("verified") == 1 and c.get("active") == 1), choices[0])
-
-    company = target.get("parentCompanyName") or target.get("companyName") or ""
-    print(f"Login: signing in to '{company}' / '{target.get('locationName')}' (cid {target.get('cid')}) ...")
-    sign_in_link = target.get("signInLink")
-    if not sign_in_link:
-        print("Login: the account has no sign-in link. It may need email verification.", file=sys.stderr)
-        sys.exit(1)
-    session.get(sign_in_link, headers=headers, timeout=60)
-
-    print("Login: cookies after sign-in:", sorted(session.cookies.keys()))
-    if not session.cookies.get("PHPSESSID"):
-        print("Login: no PHPSESSID cookie after sign-in. Login did not complete.", file=sys.stderr)
-        sys.exit(1)
-    return build_headers()
-
-
-def resolve_warehouse(session, headers, name):
-    """Return the c_id of the warehouse whose name is `name`."""
-    response = session.get(WAREHOUSES_URL, headers=headers, timeout=60)
-    response.raise_for_status()
-    try:
-        items = response.json()
-    except ValueError:
-        print("Warehouse list did not return JSON. First 500 characters:\n" + response.text[:500], file=sys.stderr)
-        sys.exit(1)
-    if isinstance(items, dict):
-        items = items.get("data") or []
-
-    for item in items:
-        if str(item.get("companyname", "")).strip().lower() == name.strip().lower():
-            return item.get("c_id")
-
-    names = ", ".join(str(item.get("companyname")) for item in items) or "none"
-    print(f"Warehouse '{name}' not found. Available warehouses: {names}", file=sys.stderr)
-    sys.exit(1)
-
-
-def find_value(data, keys):
-    """Search nested JSON for the first key in `keys` with a non-empty value."""
-    if isinstance(data, dict):
-        for key in keys:
-            value = data.get(key)
-            if isinstance(value, (int, float)) or (isinstance(value, str) and value.strip()):
-                return value
-        for value in data.values():
-            found = find_value(value, keys)
-            if found is not None:
-                return found
-    elif isinstance(data, list):
-        for item in data:
-            found = find_value(item, keys)
-            if found is not None:
-                return found
-    return None
-
-
-def request_report_job(session, headers, start, end, cids):
-    """Call API 1. Returns the job (report) ID."""
-    params = {
-        "dateRange[start]": start,
-        "dateRange[end]": end,
-        "selected_cids": cids,
-    }
-    response = session.get(QUEUE_URL, headers=headers, params=params, timeout=60)
-    response.raise_for_status()
-    try:
-        data = response.json()
-    except ValueError:
-        print("API 1 did not return JSON. First 500 characters:\n" + response.text[:500], file=sys.stderr)
-        sys.exit(1)
-
-    job_id = find_value(data, ("data", "job_id", "jobId", "report_id", "reportId", "id"))
-    if job_id is None:
-        print("No job ID found in API 1 response:\n" + json.dumps(data, indent=2)[:1500], file=sys.stderr)
-        sys.exit(1)
-    return job_id
-
-
-def find_job(session, headers, job_id):
-    """Call API 2 and return the job entry whose id matches `job_id`."""
-    response = session.get(EXPORT_URL, headers=headers, timeout=60)
-    response.raise_for_status()
-    try:
-        jobs = json.loads(response.text)
-    except ValueError:
-        print("API 2 did not return JSON. First 500 characters:\n" + response.text[:500], file=sys.stderr)
-        sys.exit(1)
-
-    if isinstance(jobs, dict):
-        jobs = jobs.get("data") or [jobs]
-    for job in jobs:
-        if str(job.get("id")) == str(job_id):
-            return job
-    return None
-
-
-def wait_for_link(session, headers, job_id, interval, attempts):
-    job = None
-    for _ in range(attempts):
-        job = find_job(session, headers, job_id)
-        if job is None:
-            print(f"Job {job_id} not found in API 2 list yet. Waiting {interval}s ...")
-        else:
-            status = str(job.get("status_name") or "")
-            if any(word in status.lower() for word in FAIL_WORDS):
-                print("Report job failed:\n" + json.dumps(job, indent=2)[:1500], file=sys.stderr)
-                sys.exit(1)
-            link = job.get("downloadLink")
-            if link:
-                return job, link
-            print(f"Job {job_id} status: {status or 'unknown'}. Waiting {interval}s ...")
+        status = str(data.get("reportStatus") or "")
+        link = data.get("downloadUrl")
+        if any(word in status.lower() for word in FAIL_WORDS):
+            stop(f"Report job failed. Status: {status}")
+        if link and status.upper() == "COMPLETED":
+            return status, link
+        print(f"Report {report_id} status: {status or 'unknown'}. Waiting {interval}s ...")
         time.sleep(interval)
-    print(f"No download link for job {job_id} after {attempts} checks.\n" + json.dumps(job, indent=2)[:1500], file=sys.stderr)
-    sys.exit(1)
+
+    stop(f"No download link for report {report_id} after {attempts} checks.")
 
 
-def download_file(session, headers, link, out_path):
+def download_file(session, link, out_path):
     print("Downloading report file ...")
-    response = session.get(link, headers=headers, timeout=600)
+    response = session.get(link, timeout=600)
     response.raise_for_status()
     folder = os.path.dirname(os.path.abspath(out_path))
     os.makedirs(folder, exist_ok=True)
@@ -300,18 +171,34 @@ def download_file(session, headers, link, out_path):
     return out_path
 
 
-def read_report_rows(csv_path):
-    """Read the report CSV and return all rows with only the columns for BigQuery."""
+def clean_value(value, kind):
+    value = (value or "").strip()
+    if not value:
+        return None
+    if kind == "INTEGER":
+        return int(float(value))
+    if kind == "DATE":
+        return value[:10]
+    return value
+
+
+def read_report_rows(csv_path, warehouse):
+    """Read the report CSV and return all rows for the warehouse."""
     rows = []
+    warehouses = set()
     with open(csv_path, newline="", encoding="utf-8-sig") as handle:
         for row in csv.DictReader(handle):
+            location = (row.get("warehouseLocation") or "").strip()
+            warehouses.add(location)
+            if warehouse and location.lower() != warehouse.strip().lower():
+                continue
             item = {}
             for name, (column, kind) in REPORT_COLUMNS.items():
-                value = (row.get(column) or "").strip() or None
-                if value is not None and kind == "INTEGER":
-                    value = int(value)
-                item[name] = value
+                item[name] = clean_value(row.get(column), kind) if column else None
             rows.append(item)
+    if not rows:
+        names = ", ".join(sorted(warehouses)) or "none"
+        stop(f"No rows for warehouse '{warehouse}'. Warehouses in the report: {names}")
     return rows
 
 
@@ -337,48 +224,46 @@ def load_to_bigquery(client, rows, table_id):
 
 def main():
     load_dotenv()
-    parser = argparse.ArgumentParser(description="Download the EasyEcom New GRN Detailed report.")
-    today_end = datetime.now().strftime("%Y-%m-%d 23:59:59")
-    parser.add_argument("--start", default=DEFAULT_START, help=f"Start date (default: {DEFAULT_START})")
-    parser.add_argument("--end", default=today_end, help="End date (default: today 23:59:59)")
+    today = datetime.now().strftime("%Y-%m-%d")
+    parser = argparse.ArgumentParser(description="Download the EasyEcom GRN Details report with the API.")
+    parser.add_argument("--start", default=DEFAULT_START, help=f"Start date YYYY-MM-DD (default: {DEFAULT_START})")
+    parser.add_argument("--end", default=today, help="End date YYYY-MM-DD (default: today)")
     parser.add_argument("--warehouse", default=DEFAULT_WAREHOUSE,
-                        help=f"Warehouse name (default: {DEFAULT_WAREHOUSE})")
-    parser.add_argument("--cid", default="", help="Account (company) id to sign in to, when the email has more than one")
+                        help=f"Warehouse name (default: {DEFAULT_WAREHOUSE}). Use '' to keep all warehouses.")
     parser.add_argument("--out", default="grn_detailed_report.csv", help="Output file path")
-    parser.add_argument("--poll-interval", type=int, default=10, help="Seconds between checks")
-    parser.add_argument("--poll-attempts", type=int, default=60, help="Maximum number of checks")
+    parser.add_argument("--poll-interval", type=int, default=10, help="Seconds between status checks")
+    parser.add_argument("--poll-attempts", type=int, default=60, help="Maximum number of status checks")
     args = parser.parse_args()
 
-    cookie = os.environ.get("EASYECOM_COOKIE", "").strip()
-    xsrf = os.environ.get("EASYECOM_XSRF_TOKEN", "").strip()
     email = os.environ.get("EASYECOM_EMAIL", "").strip()
     password = os.environ.get("EASYECOM_PASSWORD", "")
+    api_key = os.environ.get("EASYECOM_API_KEY", "").strip()
+    location_key = os.environ.get("EASYECOM_LOCATION_KEY", "").strip()
+    missing = [name for name, value in (
+        ("EASYECOM_EMAIL", email),
+        ("EASYECOM_PASSWORD", password),
+        ("EASYECOM_API_KEY", api_key),
+        ("EASYECOM_LOCATION_KEY", location_key),
+    ) if not value]
+    if missing:
+        stop("Missing environment variables: " + ", ".join(missing))
 
     with requests.Session() as session:
-        if cookie:
-            print("Using cookie from EASYECOM_COOKIE (login skipped).")
-            headers = build_headers(cookie, xsrf)
-        else:
-            if not email or not password:
-                print("Set EASYECOM_EMAIL and EASYECOM_PASSWORD (or EASYECOM_COOKIE) in the environment or in .env.",
-                      file=sys.stderr)
-                sys.exit(1)
-            headers = login(session, email, password, args.cid)
+        token = get_jwt_token(session, api_key, email, password, location_key)
+        headers = {"x-api-key": api_key, "Authorization": "Bearer " + token}
 
-        cids = str(resolve_warehouse(session, headers, args.warehouse))
-        print(f"Warehouse: {args.warehouse} (id {cids})")
-        print(f"Date range: {args.start} to {args.end}")
-        print("API 1: requesting report job ...")
-        job_id = request_report_job(session, headers, args.start, args.end, cids)
-        print(f"Job ID: {job_id}")
+        report_id = request_report(session, headers, args.start, args.end)
+        print(f"Report id: {report_id}")
 
-        job, link = wait_for_link(session, headers, job_id, args.poll_interval, args.poll_attempts)
-        print(f"Job status: {job.get('status_name')}")
+        status, link = wait_for_download_link(session, headers, report_id, args.poll_interval, args.poll_attempts)
+        print(f"Report status: {status}")
 
-        out_path = download_file(session, headers, link, args.out)
+        out_path = download_file(session, link, args.out)
         print(f"Saved: {os.path.abspath(out_path)}")
 
-    rows = read_report_rows(out_path)
+    rows = read_report_rows(out_path, args.warehouse)
+    print(f"Rows for warehouse '{args.warehouse}': {len(rows)}")
+
     client = bigquery.Client.from_service_account_json(BQ_KEY_FILE)
     table_id = f"{client.project}.{BQ_DATASET}.{BQ_TABLE}"
     load_to_bigquery(client, rows, table_id)

@@ -1,8 +1,6 @@
 name: EasyEcom GRN daily
 
 on:
-  # Schedule removed: EasyEcom shows a CAPTCHA to GitHub runner addresses.
-  # Start the job by hand from the Actions tab (workflow_dispatch).
   workflow_dispatch:
 
 jobs:
@@ -15,19 +13,17 @@ jobs:
         with:
           python-version: "3.13"
 
-      - run: pip install requests google-cloud-bigquery playwright
-      - run: playwright install --with-deps chromium
+      - run: pip install requests google-cloud-bigquery
 
       - name: Write BigQuery key file
         env:
           BQ_KEY: ${{ secrets.BIGQUERY_SERVICE_ACCOUNT }}
         run: printf '%s' "$BQ_KEY" > bigquery_service_account.json
 
-      - name: Log in with a browser
+      - name: Download GRN report and load to BigQuery
         env:
           EASYECOM_EMAIL: ${{ secrets.EASYECOM_EMAIL }}
           EASYECOM_PASSWORD: ${{ secrets.EASYECOM_PASSWORD }}
-        run: python .github/scripts/browser_login.py
-
-      - name: Download GRN report and load to BigQuery
+          EASYECOM_API_KEY: ${{ secrets.EASYECOM_API_KEY }}
+          EASYECOM_LOCATION_KEY: ${{ secrets.EASYECOM_LOCATION_KEY }}
         run: python easyecom_grn_report.py --out "$RUNNER_TEMP/grn_detailed_report.csv"
