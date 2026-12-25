@@ -28,7 +28,7 @@ The layout follows the attached Excel file.
 11. Add two tables side by side:
     - Completed GRN SLA: filter `grn_status` = Completed; row `sla_status`; metrics count of `po_id`, sum `po_ordered_qty`, sum `grn_received_qty`.
     - Pending GRN SLA: same, but filter `grn_status` = Pending; add sum `pending_grn_qty`.
-12. Add the detail table at the bottom: fields `po_id`, `vendor_name`, `po_status`, `po_date`, `grn_no`, `grn_date`, `po_ordered_qty`, `grn_received_qty`, `pending_grn_qty`, `ageing_days`, `sla_status`. Sort by `ageing_days` (descending).
+12. Add the detail table at the bottom: fields `po_id`, `vendor_name`, `po_status`, `po_date`, `vehicle_arrived_date`, `grn_no`, `grn_date`, `po_ordered_qty`, `grn_received_qty`, `pending_grn_qty`, `ageing_days`, `sla_status`. Sort by `ageing_days` (descending).
 13. Add a scorecard for "Last Updated": metric `updated_at`, aggregation **MAX**, type **Date & Time**.
 
 ## Page 2: Per Day Performance (source: `grn_per_day`)
@@ -42,5 +42,9 @@ The layout follows the attached Excel file.
 ## Notes
 
 - The workflow runs three times a day (09:00, 13:00, 18:00 IST) and replaces the rows in `grn_detailed`, so `updated_at` (UTC) always shows the last load time.
-- SLA is 2 days, counted from PO date to GRN date (today for pending POs).
+- SLA is 2 days, counted from `vehicle_arrived_date` (Inward SLA sheet, matched by `Po Number` = `po_id`) to the last GRN date. For pending POs the end date is today.
+- The `sla_status` values stay the same: `Completed Within SLA`, `Completed - SLA Breached`, `Pending - Within SLA`, `Pending - SLA Breached`, `Completed - Date Missing`, `Pending - Date Missing`. A missing vehicle arrived date gives `Completed - Date Missing` or `Pending - Date Missing`.
+- After the first run with the new column: in Looker Studio open **Resource → Manage added data sources**. Select `grn_po_summary` and click **Refresh fields**. Do the same for `grn_detailed` if you use the detail table. The new field `vehicle_arrived_date` then shows in the field list.
+- The calculated fields (`Completed POs`, `Pending POs`, `Within SLA POs`, `Breached POs`, `Within SLA Qty`, `SLA % by Qty`, `SLA % by PO`) still work. You do not need to change them.
+- `ageing_days` now means: last GRN date minus `vehicle_arrived_date` (today minus `vehicle_arrived_date` for pending POs).
 - The report only has POs that have a GRN.

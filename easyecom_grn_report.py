@@ -10,7 +10,10 @@ Flow:
   3. Poll GET https://api.easyecom.io/reports/download?reportId=... until
      the report is COMPLETED and has a download link.
   4. Download the CSV file.
-  5. Store all rows in BigQuery (table created when missing).
+  5. Read the "Inward SLA" tab of the Google Sheet as CSV and get the
+     Vehicle Arrived Date for each PO Number.
+  6. Store all rows in BigQuery (table created when missing). Each row
+     gets vehicle_arrived_date.
 
 Defaults: start = 2026-12-01, end = today, warehouse = Orchid_Malur01.
 
@@ -19,6 +22,7 @@ Environment variables (or a .env file next to this script):
   EASYECOM_EMAIL         EasyEcom login email (only needed for a new token)
   EASYECOM_PASSWORD      EasyEcom login password (only needed for a new token)
   EASYECOM_LOCATION_KEY  Seller ID (location key) of the login location (only needed for a new token)
+  INWARD_SLA_SHEET_URL   CSV link of the Inward SLA tab (optional; default is the report sheet)
 
 Example:
   python easyecom_grn_report.py
@@ -27,11 +31,13 @@ Example:
 import argparse
 import base64
 import csv
+import io
 import json
 import os
+import re
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 from google.cloud import bigquery
@@ -50,6 +56,12 @@ BQ_DATASET = "Easyecom_orders"
 BQ_TABLE = "grn_detailed"
 BQ_LOCATION = "asia-south1"
 
+# Inward SLA tab of the Google Sheet (gid = tab id).
+SHEET_ID = "1A_GFzpEfkY1mxbMNe_CzGlPhlc5n21e-uk1YdXNCDuY"
+SHEET_GID = "1221415919"
+SHEET_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv&gid={SHEET_GID}"
+SHEET_URL_ENV = "INWARD_SLA_SHEET_URL"
+
 # BigQuery column: (report CSV column, BigQuery type)
 # The API report has no vendor code and no category column.
 REPORT_COLUMNS = {
@@ -66,7 +78,15 @@ REPORT_COLUMNS = {
     "category": (None, "STRING"),
     "po_ordered_qty": ("poQty", "INTEGER"),
     "grn_received_qty": ("receivedQty", "INTEGER"),
+    "vehicle_arrived_date": (None, "DATE"),
 }
+
+# Date formats used in the Inward SLA sheet.
+DATE_FORMATS = (
+    "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%Y/%m/%d",
+    "%d-%m-%y", "%d/%m/%y", "%d-%b-%Y", "%d-%b-%y",
+    "%d %b %Y", "%d %B %Y", "%d %b %y", "%b %d, %Y", "%b %d %Y",
+)
 
 FAIL_WORDS = ("fail", "error", "cancel")
 
@@ -224,6 +244,122 @@ def clean_value(value, kind):
     return value
 
 
+def normalize_po(value):
+    """Return a clean PO id so the report po_id and the sheet Po Number match."""
+    text = str(value or "").strip().strip('"').strip("'").upper()
+    if re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".")[0]
+    return re.sub(r"\s+", "", text)
+
+
+def parse_sheet_date(value):
+    """Return a date (YYYY-MM-DD) from a sheet date cell, or None."""
+    text = str(value or "").strip().strip('"').strip("'")
+    if not text or text.lower() in ("-", "na", "n/a", "nil", "none", "nan"):
+        return None
+    # Google Sheets can give a date as a day number (serial date).
+    if re.fullmatch(r"\d{5}(\.\d+)?", text):
+        serial = float(text)
+        if 20000 <= serial <= 80000:
+            return (date(1899, 12, 30) + timedelta(days=int(serial))).isoformat()
+    # ddmmyyyy
+    if re.fullmatch(r"\d{8}", text):
+        try:
+            return date(int(text[4:]), int(text[2:4]), int(text[:2])).isoformat()
+        except ValueError:
+            pass
+    first = re.split(r"[ T]", text, maxsplit=1)[0]
+    for part in (first, text):
+        for fmt in DATE_FORMATS:
+            try:
+                return datetime.strptime(part, fmt).date().isoformat()
+            except ValueError:
+                continue
+    return None
+
+
+def find_sheet_columns(headers):
+    """Return the PO Number column and the vehicle arrived date column."""
+    simple = {name: re.sub(r"[^a-z0-9]", "", (name or "").lower()) for name in headers if name}
+    po_column = None
+    for name, key in simple.items():
+        if key in ("ponumber", "pono", "poid", "po"):
+            po_column = name
+            break
+    if not po_column:
+        for name, key in simple.items():
+            if "po" in key and "number" in key:
+                po_column = name
+                break
+    vehicle_column = None
+    for name, key in simple.items():
+        if "vehicle" in key and "date" in key:
+            vehicle_column = name
+            break
+    if not vehicle_column:
+        for name, key in simple.items():
+            if "vehicle" in key and ("arriv" in key or "reach" in key):
+                vehicle_column = name
+                break
+    if not vehicle_column:
+        for name, key in simple.items():
+            if "vehicle" in key:
+                vehicle_column = name
+                break
+    return po_column, vehicle_column
+
+
+def fetch_sheet_csv(url):
+    """Download the Inward SLA tab as CSV text."""
+    print("Inward SLA sheet: downloading ...")
+    response = requests.get(url, timeout=120)
+    if response.status_code in (401, 403):
+        stop(f"Cannot read the Inward SLA sheet: Google refused access (HTTP {response.status_code}).\n"
+             "In the sheet click Share > General access > Anyone with the link > Viewer.\n"
+             f"Or publish the tab as CSV and set {SHEET_URL_ENV}.")
+    if response.status_code != 200:
+        stop(f"Cannot download the Inward SLA sheet (HTTP {response.status_code}).")
+    text = response.content.decode("utf-8-sig", errors="replace")
+    start = text.lstrip()[:300].lower()
+    if start.startswith("<!doctype") or start.startswith("<html") or "<html" in start:
+        stop("Cannot read the Inward SLA sheet: Google returned the login page.\n"
+             "In the sheet click Share > General access > Anyone with the link > Viewer.\n"
+             f"Or publish the tab as CSV and set {SHEET_URL_ENV}.")
+    return text
+
+
+def read_vehicle_dates(csv_text):
+    """Read the sheet CSV and return {PO id: vehicle arrived date}."""
+    reader = csv.DictReader(io.StringIO(csv_text))
+    headers = reader.fieldnames or []
+    po_column, vehicle_column = find_sheet_columns(headers)
+    if not po_column or not vehicle_column:
+        stop("Cannot find the PO Number and vehicle date columns in the Inward SLA sheet.\n"
+             "Columns found: " + ", ".join(h for h in headers if h))
+    dates = {}
+    rows = 0
+    bad_dates = 0
+    for row in reader:
+        rows += 1
+        po_id = normalize_po(row.get(po_column))
+        if not po_id:
+            continue
+        raw_date = (row.get(vehicle_column) or "").strip()
+        arrived = parse_sheet_date(raw_date)
+        if raw_date and not arrived:
+            bad_dates += 1
+            continue
+        if arrived and (po_id not in dates or arrived > dates[po_id]):
+            dates[po_id] = arrived
+    print(f"Inward SLA sheet: {rows} rows, {len(dates)} POs with a vehicle arrived date "
+          f"(columns: '{po_column}' and '{vehicle_column}').")
+    if bad_dates:
+        print(f"Inward SLA sheet: {bad_dates} rows have a vehicle date that could not be read.")
+    if not dates:
+        stop("No vehicle arrived dates found in the Inward SLA sheet.")
+    return dates
+
+
 def read_report_rows(csv_path, warehouse):
     """Read the report CSV and return all rows for the warehouse."""
     rows = []
@@ -273,6 +409,8 @@ def main():
     parser.add_argument("--warehouse", default=DEFAULT_WAREHOUSE,
                         help=f"Warehouse name (default: {DEFAULT_WAREHOUSE}). Use '' to keep all warehouses.")
     parser.add_argument("--out", default="grn_detailed_report.csv", help="Output file path")
+    parser.add_argument("--sheet-url", default=os.environ.get(SHEET_URL_ENV, SHEET_URL),
+                        help=f"CSV link of the Inward SLA tab (default: env {SHEET_URL_ENV} or the report sheet)")
     parser.add_argument("--poll-interval", type=int, default=10, help="Seconds between status checks")
     parser.add_argument("--poll-attempts", type=int, default=60, help="Maximum number of status checks")
     args = parser.parse_args()
@@ -314,6 +452,17 @@ def main():
 
     rows = read_report_rows(out_path, args.warehouse)
     print(f"Rows for warehouse '{args.warehouse}': {len(rows)}")
+
+    vehicle_dates = read_vehicle_dates(fetch_sheet_csv(args.sheet_url))
+    matched = 0
+    for row in rows:
+        arrived = vehicle_dates.get(normalize_po(row.get("po_id")))
+        row["vehicle_arrived_date"] = arrived
+        if arrived:
+            matched += 1
+    print(f"Vehicle arrived date matched for {matched} of {len(rows)} report rows.")
+    if matched == 0:
+        print("Warning: no PO id matched the sheet. Check the Po Number column.")
 
     client = bigquery.Client.from_service_account_json(BQ_KEY_FILE)
     table_id = f"{client.project}.{BQ_DATASET}.{BQ_TABLE}"
