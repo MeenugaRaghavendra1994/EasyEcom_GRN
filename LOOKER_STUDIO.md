@@ -41,7 +41,7 @@ The layout follows the attached Excel file.
 
 ## Notes
 
-- The workflow runs three times a day (09:00, 13:00, 18:00 IST) and replaces the rows in `grn_detailed`, so `updated_at` (UTC) always shows the last load time.
+- The workflow runs three times a day (09:00, 13:00, 18:00 IST) and replaces the rows in `grn_detailed`, so `updated_at` (Indian time, IST) always shows the last load time.
 - SLA is 2 days, counted from `vehicle_arrived_date` (Inward SLA sheet, matched by `Po Number` = `po_id`) to the last GRN date. For pending POs the end date is today.
 - The `sla_status` values stay the same: `Completed Within SLA`, `Completed - SLA Breached`, `Pending - Within SLA`, `Pending - SLA Breached`, `Completed - Date Missing`, `Pending - Date Missing`. A missing vehicle arrived date gives `Completed - Date Missing` or `Pending - Date Missing`.
 - After the first run with the new column: in Looker Studio open **Resource → Manage added data sources**. Select `grn_po_summary` and click **Refresh fields**. Do the same for `grn_detailed` if you use the detail table. The new field `vehicle_arrived_date` then shows in the field list.

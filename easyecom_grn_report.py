@@ -55,6 +55,8 @@ BQ_KEY_FILE = "bigquery_service_account.json"
 BQ_DATASET = "Easyecom_orders"
 BQ_TABLE = "grn_detailed"
 BQ_LOCATION = "asia-south1"
+# Indian Standard Time (UTC + 5:30). updated_at is stored in this time.
+IST = timezone(timedelta(hours=5, minutes=30))
 
 # Inward SLA tab of the Google Sheet (gid = tab id).
 SHEET_ID = "1A_GFzpEfkY1mxbMNe_CzGlPhlc5n21e-uk1YdXNCDuY"
@@ -386,12 +388,12 @@ def load_to_bigquery(client, rows, table_id):
     dataset.location = BQ_LOCATION
     client.create_dataset(dataset, exists_ok=True)
 
-    updated_at = datetime.now(timezone.utc).isoformat()
+    updated_at = datetime.now(IST).replace(tzinfo=None).isoformat(timespec="seconds")
     for row in rows:
         row["updated_at"] = updated_at
 
     schema = [bigquery.SchemaField(name, kind) for name, (_, kind) in REPORT_COLUMNS.items()]
-    schema.append(bigquery.SchemaField("updated_at", "TIMESTAMP"))
+    schema.append(bigquery.SchemaField("updated_at", "DATETIME"))
     client.create_table(bigquery.Table(table_id, schema=schema), exists_ok=True)
 
     # The report holds the full date range, so the table is replaced.

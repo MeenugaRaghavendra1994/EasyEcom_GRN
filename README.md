@@ -32,7 +32,7 @@ The Google Sheet must be open to the link: **Share → General access → Anyone
 
 ## BigQuery objects
 
-- `Easyecom_orders.grn_detailed`: the report rows (all rows, 13 columns, plus `vehicle_arrived_date` from the Inward SLA sheet and `updated_at` = load time in UTC). The API report has no vendor code and no category, so `vendor_code` and `category` are empty.
+- `Easyecom_orders.grn_detailed`: the report rows (all rows, 13 columns, plus `vehicle_arrived_date` from the Inward SLA sheet and `updated_at` = load time in Indian time (IST)). The API report has no vendor code and no category, so `vendor_code` and `category` are empty.
 - `Easyecom_orders.grn_po_summary`: one row per PO, with vehicle arrived date, pending quantity, ageing days and SLA status. SLA = 2 days, counted from `vehicle_arrived_date` to the last GRN date (today for pending POs). The view SQL is in `sql/grn_po_summary.sql`.
 - `Easyecom_orders.grn_per_day`: GRN quantity per day, with a daily capacity of 5000.
 
